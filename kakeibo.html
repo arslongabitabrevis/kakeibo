@@ -67,6 +67,7 @@ input:focus{border-color:var(--acc)}
   <button class="nb"    id="nb-settings" onclick="goTab('settings')"><span class="nb-ic">⚙️</span>設定</button>
 </nav>
 <input type="file" id="fi-gal" accept="image/*" style="display:none" onchange="handleGallery(this)">
+<input type="file" id="fi-imp" accept=".json,application/json,text/plain" style="display:none" onchange="doImportFile(this)">
 
 <script>
 // ── カテゴリ ─────────────────────────────────────────────────────────────────
@@ -119,10 +120,122 @@ function load() {
   try { var v=localStorage.getItem('kk_tx_'+MONTH);  if(v) S.txs=JSON.parse(v); } catch(e){}
   try { var v=localStorage.getItem('kk_cfg');         if(v) S.cfg=JSON.parse(v); } catch(e){}
   try { var v=localStorage.getItem('kk_apikey');      if(v) S.apikey=v;          } catch(e){}
+  try { var v=localStorage.getItem('kk_lastbackup');  if(v) S.lastBackup=v;      } catch(e){}
 }
 function saveTx()  { try { localStorage.setItem('kk_tx_'+MONTH, JSON.stringify(S.txs)); } catch(e){} }
 function saveCfg() { try { localStorage.setItem('kk_cfg',        JSON.stringify(S.cfg)); } catch(e){} }
 function saveKey() { try { localStorage.setItem('kk_apikey',     S.apikey);              } catch(e){} }
+
+// ── バックアップ ─────────────────────────────────────────────────────────────
+function daysSince(iso) { return Math.floor((Date.now()-new Date(iso).getTime())/86400000); }
+
+// 保存されている全月の記録を集める（キー kk_tx_YYYY-MM）
+function collectMonths() {
+  var months={};
+  try {
+    for (var i=0;i<localStorage.length;i++) {
+      var k=localStorage.key(i);
+      if (k && k.indexOf('kk_tx_')===0) {
+        try { var arr=JSON.parse(localStorage.getItem(k)); if(Array.isArray(arr)) months[k.slice(6)]=arr; } catch(e){}
+      }
+    }
+  } catch(e){}
+  return months;
+}
+function countAllTx() {
+  var m=collectMonths(), n=0;
+  Object.keys(m).forEach(function(k){ n+=m[k].length; });
+  return n;
+}
+// APIキーは含めない
+function buildExport() {
+  return JSON.stringify({version:2, exportedAt:new Date().toISOString(), months:collectMonths(), cfg:S.cfg}, null, 2);
+}
+function markBackup() {
+  S.lastBackup=new Date().toISOString();
+  try { localStorage.setItem('kk_lastbackup', S.lastBackup); } catch(e){}
+  render();
+}
+function backupStatus() {
+  if (!S.lastBackup) return '前回のバックアップ：なし';
+  var d=new Date(S.lastBackup);
+  return '前回のバックアップ：'+(d.getMonth()+1)+'月'+d.getDate()+'日（'+daysSince(S.lastBackup)+'日前）';
+}
+// 記録があり、未バックアップまたは7日以上経過していたら表示
+function backupBanner() {
+  if (!countAllTx()) return '';
+  var d=S.lastBackup ? daysSince(S.lastBackup) : null;
+  if (d!==null && d<7) return '';
+  var msg = d===null ? 'まだバックアップがありません。' : '前回のバックアップから'+d+'日経っています。';
+  return '<div class="warn">💾 <strong>'+msg+'</strong><br>ブラウザのデータを消すと、記録は元に戻せません。'
+    +'<div class="btn-row" style="margin-top:10px">'
+    +'<button class="btn btn-s" style="padding:10px;font-size:13px" onclick="copyBackup()">テキストをコピー</button>'
+    +'<button class="btn btn-p" style="padding:10px;font-size:13px" onclick="saveBackupFile()">ファイルに保存</button>'
+    +'</div></div>';
+}
+function fallbackCopy(text, done) {
+  var ta=document.createElement('textarea');
+  ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
+  document.body.appendChild(ta); ta.select();
+  var ok=false;
+  try { ok=document.execCommand('copy'); } catch(e){}
+  document.body.removeChild(ta);
+  if (ok) done(); else alert('コピーできませんでした。「ファイルに保存」をお使いください。');
+}
+function copyBackup() {
+  var text=buildExport();
+  function done() { markBackup(); alert('コピーしました。メモアプリなどに貼り付けて保管してください。'); }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(function(){ fallbackCopy(text, done); });
+  } else { fallbackCopy(text, done); }
+}
+function saveBackupFile() {
+  var t=new Date();
+  var ymd=t.getFullYear()+('0'+(t.getMonth()+1)).slice(-2)+('0'+t.getDate()).slice(-2);
+  var blob=new Blob([buildExport()], {type:'application/json'});
+  var url=URL.createObjectURL(blob);
+  var a=document.createElement('a');
+  a.href=url; a.download='kakeibo-backup-'+ymd+'.json';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+  markBackup();
+  alert('ファイルの保存を開始しました（kakeibo-backup-'+ymd+'.json）。Googleドライブなど端末の外にも置いておくと安全です。');
+}
+// v2（全月）とv1（当月のみ）の両形式を読み込む
+function importText(text) {
+  var data=JSON.parse(text.trim());
+  var months={};
+  if (data.version===2 && data.months && typeof data.months==='object') {
+    months=data.months;
+  } else if (Array.isArray(data.txs)) {
+    months[data.month||MONTH]=data.txs;
+  } else { throw new Error('形式が正しくありません'); }
+  var keys=Object.keys(months), n=0;
+  keys.forEach(function(k){
+    if (!/^\d{4}-\d{2}$/.test(k) || !Array.isArray(months[k])) throw new Error('形式が正しくありません');
+    n+=months[k].length;
+  });
+  if (!confirm(keys.length+'か月分・'+n+'件をインポートします。同じ月の現在の記録は上書きされます。よろしいですか？')) return;
+  keys.forEach(function(k){ try { localStorage.setItem('kk_tx_'+k, JSON.stringify(months[k])); } catch(e){} });
+  if (data.cfg) { S.cfg=data.cfg; saveCfg(); }
+  try { var v=localStorage.getItem('kk_tx_'+MONTH); S.txs=v?JSON.parse(v):[]; } catch(e){}
+  alert('インポートしました（'+n+'件）');
+  goTab('home');
+}
+function doImport() {
+  var el=document.getElementById('import-area');
+  if (!el || !el.value.trim()) { alert('データを貼り付けてください'); return; }
+  try { importText(el.value); } catch(e) { alert('エラー：'+e.message); }
+}
+function doImportFile(inp) {
+  var file=inp.files && inp.files[0];
+  if (!file) return;
+  var reader=new FileReader();
+  reader.onload=function(ev){ try { importText(ev.target.result); } catch(e) { alert('エラー：'+e.message); } };
+  reader.onerror=function(){ alert('ファイルを読み込めませんでした'); };
+  reader.readAsText(file);
+  inp.value='';
+}
 
 // ── ユーティリティ ───────────────────────────────────────────────────────────
 function fy(n) { return '¥' + Math.round(n).toLocaleString('ja-JP'); }
@@ -312,7 +425,7 @@ function renderHome() {
       +(cb>0?'<span style="font-size:11px;color:#94a3b8;margin-left:2px">/ '+fy(cb)+'</span>':'')
       +'</div>'+(cb>0&&sp>0?pbar(sp,cb,c.clr):'')+'</div>';
   }).join('');
-  return apiWarn
+  return backupBanner()+apiWarn
     +'<div class="hdr"><h2>'+ml+'</h2><span style="font-size:12px;font-weight:500;color:'+sclr+'">'+stxt+'</span></div>'
     +'<div class="card"><div class="gauge-wrap">'+gauge(pct)
     +'<div class="gauge-lbl"><div style="font-size:28px;font-weight:700;letter-spacing:-1px">'+fy(total)+'</div>'
@@ -433,14 +546,16 @@ function renderSettings() {
     +'<input type="number" inputmode="numeric" id="cfg-mb" value="'+(S.cfg.monthlyBudget||0)+'" style="font-size:22px;font-weight:700"></div>'
     +'<div class="card"><div class="lbl" style="margin-bottom:12px">カテゴリ別上限額（円）</div>'+fields+'</div>'
     +'<button class="btn btn-p" id="svbtn" onclick="doSave()">保存する</button>'
-    +'<div class="card"><div class="lbl" style="margin-bottom:8px">📤 データエクスポート</div>'
-    +'<p style="font-size:12px;color:#64748b;margin-bottom:8px;line-height:1.6">別の端末・URLへの移行時に使います。</p>'
-    +'<button class="btn btn-s" onclick="doExport()" style="margin-bottom:8px">エクスポートする</button>'
-    +'<textarea id="export-area" style="width:100%;height:80px;font-size:11px;border:1px solid var(--bdr);border-radius:8px;padding:8px;font-family:monospace;resize:none;background:#f8fafc" placeholder="エクスポートボタンを押すとここに表示されます" readonly></textarea></div>'
-    +'<div class="card"><div class="lbl" style="margin-bottom:8px">📥 データインポート</div>'
-    +'<p style="font-size:12px;color:#64748b;margin-bottom:8px;line-height:1.6">エクスポートしたテキストを貼り付けてください。<br><strong style="color:#a32d2d">現在のデータは上書きされます。</strong></p>'
-    +'<textarea id="import-area" style="width:100%;height:80px;font-size:11px;border:1px solid var(--bdr);border-radius:8px;padding:8px;font-family:monospace;resize:none" placeholder="エクスポートデータをここに貼り付け"></textarea>'
-    +'<button class="btn btn-s" onclick="doImport()" style="margin-top:8px">インポートする</button></div>'
+    +'<div class="card"><div class="lbl" style="margin-bottom:8px">💾 バックアップ</div>'
+    +'<p style="font-size:12px;color:#64748b;margin-bottom:4px;line-height:1.6">'+backupStatus()+'</p>'
+    +'<p style="font-size:12px;color:#64748b;margin-bottom:10px;line-height:1.6">全期間の記録と予算設定を保存します（APIキーは含まれません）。端末の外（Googleドライブなど）にも置いてください。</p>'
+    +'<div class="btn-row"><button class="btn btn-s" onclick="copyBackup()">テキストをコピー</button>'
+    +'<button class="btn btn-p" onclick="saveBackupFile()">ファイルに保存</button></div></div>'
+    +'<div class="card"><div class="lbl" style="margin-bottom:8px">📥 バックアップから復元</div>'
+    +'<p style="font-size:12px;color:#64748b;margin-bottom:8px;line-height:1.6">保存したファイル、またはコピーしたテキストから復元します。<br><strong style="color:#a32d2d">同じ月の現在の記録は上書きされます。</strong></p>'
+    +'<button class="btn btn-s" onclick="document.getElementById(\'fi-imp\').click()" style="margin-bottom:8px">ファイルを選んで復元</button>'
+    +'<textarea id="import-area" style="width:100%;height:80px;font-size:11px;border:1px solid var(--bdr);border-radius:8px;padding:8px;font-family:monospace;resize:none" placeholder="またはバックアップのテキストをここに貼り付け"></textarea>'
+    +'<button class="btn btn-s" onclick="doImport()" style="margin-top:8px">貼り付けたテキストから復元</button></div>'
     +'</div>';
 }
 
@@ -520,27 +635,6 @@ function toggleKey() {
   if(!inp) return;
   inp.type=inp.type==='password'?'text':'password';
   if(btn) btn.textContent=inp.type==='password'?'👁':'🙈';
-}
-
-function doExport() {
-  var data={version:1,month:MONTH,txs:S.txs,cfg:S.cfg};
-  var el=document.getElementById('export-area');
-  if(el){el.value=JSON.stringify(data,null,2);el.select();}
-}
-
-function doImport() {
-  var el=document.getElementById('import-area');
-  if(!el||!el.value.trim()){alert('データを貼り付けてください');return;}
-  try {
-    var data=JSON.parse(el.value.trim());
-    if(!data.txs||!Array.isArray(data.txs)) throw new Error('形式が正しくありません');
-    S.txs=data.txs;
-    if(data.cfg) S.cfg=data.cfg;
-    saveTx(); saveCfg();
-    el.value='';
-    alert('インポートしました（'+S.txs.length+'件）');
-    goTab('home');
-  } catch(e) { alert('エラー：'+e.message); }
 }
 
 // ── 起動 ─────────────────────────────────────────────────────────────────────
